@@ -1,569 +1,823 @@
-/**
- * @file main.c
- * @brief Sistema de control para ESP32-S3 usando ESP-IDF y FreeRTOS.
- * @details Este archivo gestiona la lectura de múltiples sensores de temperatura (dos LM35 vía ADC y un DHT11)
- *          y el control de 5 relés por medio de comandos enviados por consola serial.
- * @author Alejandro zapata - Miguel alvarez - Thomas Ciro / Proyecto
- * @date 2026-10-04  
- * 
- */
-
+#include <ctype.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdbool.h>
 
 #include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 
 #include "driver/gpio.h"
+#include "driver/uart.h"
 
-#include "esp_log.h"
 #include "esp_err.h"
+#include "esp_log.h"
 #include "esp_rom_sys.h"
+#include "esp_timer.h"
 
-#include "esp_adc/adc_oneshot.h"
 #include "esp_adc/adc_cali.h"
 #include "esp_adc/adc_cali_scheme.h"
+#include "esp_adc/adc_oneshot.h"
 
-// ============================================================
-// DEFINICIONES Y CONSTANTES
-// ============================================================
+#include "dht11.h"
+#include "mqtts_client.h"
 
-/** @brief Tag principal para los mensajes de registro (ESP_LOG). */
-#define TAG "CONTROL"
+#define TAG "ENV_CTRL"
 
-/** @name Pines GPIO para Relés
- *  @{
- */
-#define RELAY_1_GPIO    GPIO_NUM_35  /**< GPIO del Relé 1 */
-#define RELAY_2_GPIO    GPIO_NUM_36  /**< GPIO del Relé 2 */
-#define RELAY_3_GPIO    GPIO_NUM_37  /**< GPIO del Relé 3 */
-#define RELAY_4_GPIO    GPIO_NUM_38  /**< GPIO del Relé 4 */
-#define RELAY_5_GPIO    GPIO_NUM_39  /**< GPIO del Relé 5 */
-/** @} */
+// ==============================================================================
+// CONFIGURACIÓN DE PINES (GPIO)
+// ==============================================================================
 
-/** @brief Cantidad total de relés en el sistema. */
-#define NUM_RELAYS      5
+// Actuadores (5 Relés)
+#define RELAY_1_GPIO GPIO_NUM_35 // Rele 1: Refrigeración celda peltier (DIS)
+#define RELAY_2_GPIO GPIO_NUM_36 // Rele 2: Celda peltier (PEL)
+#define RELAY_3_GPIO GPIO_NUM_37 // Rele 3: Calefactor (RAD)
+#define RELAY_4_GPIO GPIO_NUM_38 // Rele 4: Ventilador deshumidificador (V_DES)
+#define RELAY_5_GPIO GPIO_NUM_39 // Rele 5: Atomizadores ultrasónicos (HUM)
 
-/** @brief Estado lógico para activar relés (Activo en LOW). */
-#define RELAY_ON        0
-/** @brief Estado lógico para desactivar relés. */
-#define RELAY_OFF       1
+// Lógica de relés: Activos en nivel BAJO (Active LOW)
+#define RELAY_ON  0
+#define RELAY_OFF 1
 
-/** @name Configuración Sensor LM35 #1
- *  @{
- */
-#define LM35_GPIO           GPIO_NUM_9      /**< GPIO del sensor LM35 #1 */
-#define LM35_ADC_CHANNEL    ADC_CHANNEL_8   /**< Canal ADC1 asignado al LM35 #1 */
-#define LM35_INTERVAL_MS    1000            /**< Intervalo de lectura en ms */
-/** @} */
+// Sensores
+#define DHT11_GPIO GPIO_NUM_40   // DHT11: Temperatura y Humedad Ambiental
 
-/** @name Configuración Sensor LM35 #2
- *  @{
- */
-#define LM35_2_GPIO         GPIO_NUM_11     /**< GPIO del sensor LM35 #2 (ESP32-S3) */
-#define LM35_2_ADC_CHANNEL  ADC_CHANNEL_0   /**< Canal ADC2 asignado al LM35 #2 */
-/** @} */
+// LM35 #1: Sensor Disipador Celda Peltier (T_DIS) -> ADC1 Canal 8 (GPIO 9)
+#define LM35_DIS_GPIO        GPIO_NUM_9
+#define LM35_DIS_ADC_UNIT    ADC_UNIT_1
+#define LM35_DIS_ADC_CHANNEL ADC_CHANNEL_8
 
-/** @name Configuración Sensor DHT11
- *  @{
- */
-#define DHT11_GPIO          GPIO_NUM_40     /**< GPIO de datos para el DHT11 */
-#define DHT11_INTERVAL_MS   2000            /**< Intervalo de lectura recomendado (2s) */
-/** @} */
+// LM35 #2: Sensor Temperatura de Producto (T_PROD) -> ADC2 Canal 0 (GPIO 11)
+#define LM35_PROD_GPIO        GPIO_NUM_11
+#define LM35_PROD_ADC_UNIT    ADC_UNIT_2
+#define LM35_PROD_ADC_CHANNEL ADC_CHANNEL_0
 
-// ============================================================
-// ESTRUCTURAS Y TIPOS
-// ============================================================
+// Número de muestras para promediar lectura de LM35 y atenuar ruido
+#define LM35_AVG_SAMPLES 16
 
-/**
- * @struct relay_command_t
- * @brief Estructura enviada a la cola de FreeRTOS para conmutar un relé.
- */
+// Puerto UART hacia pantalla RP2040 (Pin Físico 2 del Pico / GP1 RX)
+#define UART_DISPLAY_PORT    UART_NUM_1
+#define UART_DISPLAY_TX_GPIO GPIO_NUM_17
+#define UART_DISPLAY_RX_GPIO GPIO_NUM_18
+#define UART_DISPLAY_BAUD    115200
+
+// Puerto UART para consola de usuario (COM17 en PC)
+#define UART_CLI_PORT UART_NUM_0
+#define UART_CLI_BAUD 115200
+
+// ==============================================================================
+// PARÁMETROS DE CONTROL Y SEGURIDAD
+// ==============================================================================
+
+// Protección celda Peltier: Si supera 50.0 °C, se apaga de inmediato
+#define PELTIER_MAX_SAFE_TEMP 50.0f
+#define PELTIER_RECOVER_TEMP  45.0f // Temperatura de reanudación segura
+
+// Bandas muertas (histéresis) para evitar conmutaciones erráticas de relés
+#define TEMP_HYSTERESIS 0.5f // ±0.5 °C
+#define HUM_HYSTERESIS  2.0f // ±2.0 %
+
+// ==============================================================================
+// ESTRUCTURA DE ESTADO DEL SISTEMA
+// ==============================================================================
+
 typedef struct {
-    uint8_t relay; /**< Número de relé objetivo (1 a 5) */
-} relay_command_t;
+    // Lecturas de sensores actuales
+    float t_amb;     // DHT11: Temperatura ambiente (°C)
+    float h_amb;     // DHT11: Humedad ambiente (%)
+    float t_dis;     // LM35 #1: Temperatura del disipador peltier (°C)
+    float t_prod;    // LM35 #2: Temperatura del producto (°C)
+    bool dht_valid;
+    bool lm35_dis_valid;
+    bool lm35_prod_valid;
 
-// ============================================================
-// VARIABLES ESTÁTICAS / GLOBALES
-// ============================================================
+    // Consignas del usuario
+    float target_temp;
+    bool temp_control_enabled;
 
-/** @brief Cola FreeRTOS para la recepción de comandos de relés. */
-static QueueHandle_t relay_queue;
+    float target_hum;
+    bool hum_control_enabled;
 
-/** @brief Mapeo de pines GPIO correspondientes a cada relé. */
-static const gpio_num_t relay_gpios[NUM_RELAYS] = {
-    RELAY_1_GPIO,
-    RELAY_2_GPIO,
-    RELAY_3_GPIO,
-    RELAY_4_GPIO,
-    RELAY_5_GPIO
+    // Estados de actuadores (true = Encendido / ON, false = Apagado / OFF)
+    bool dis_on;   // Relé 1: Refrigeración peltier
+    bool pel_on;   // Relé 2: Celda peltier
+    bool rad_on;   // Relé 3: Calefactor
+    bool v_des_on; // Relé 4: Ventilador deshumidificador
+    bool hum_on;   // Relé 5: Humidificador ultrasónico
+
+    // Estado de protección de seguridad
+    bool peltier_overheat_cutoff;
+} system_state_t;
+
+static system_state_t g_state = {
+    .t_amb = 25.0f,
+    .h_amb = 50.0f,
+    .t_dis = 30.0f,
+    .t_prod = 20.0f,
+    .dht_valid = false,
+    .lm35_dis_valid = false,
+    .lm35_prod_valid = false,
+    .target_temp = 25.0f,
+    .temp_control_enabled = false,
+    .target_hum = 50.0f,
+    .hum_control_enabled = false,
+    .dis_on = false,
+    .pel_on = false,
+    .rad_on = false,
+    .v_des_on = false,
+    .hum_on = false,
+    .peltier_overheat_cutoff = false,
 };
 
-/** @brief Arreglo con el estado actual de cada relé (true: encendido, false: apagado). */
-static bool relay_state[NUM_RELAYS] = {false, false, false, false, false};
+static SemaphoreHandle_t g_state_mutex = NULL;
 
-/** @brief Manejador de la unidad ADC1 en modo oneshot. */
-static adc_oneshot_unit_handle_t adc1_handle;
-/** @brief Manejador de la calibración para ADC1. */
-static adc_cali_handle_t adc1_cali_handle = NULL;
-/** @brief Bandera que indica si la calibración de ADC1 se inicializó con éxito. */
-static bool adc1_calibration_enabled = false;
+// Handles ADC
+static adc_oneshot_unit_handle_t s_adc1_handle = NULL;
+static adc_oneshot_unit_handle_t s_adc2_handle = NULL;
+static adc_cali_handle_t s_adc1_cali_handle = NULL;
+static adc_cali_handle_t s_adc2_cali_handle = NULL;
 
-/** @brief Manejador de la unidad ADC2 en modo oneshot. */
-static adc_oneshot_unit_handle_t adc2_handle;
-/** @brief Manejador de la calibración para ADC2. */
-static adc_cali_handle_t adc2_cali_handle = NULL;
-/** @brief Bandera que indica si la calibración de ADC2 se inicializó con éxito. */
-static bool adc2_calibration_enabled = false;
+// ==============================================================================
+// FUNCIONES AUXILIARES: ADC Y LM35
+// ==============================================================================
 
-// ============================================================
-// FUNCIONES DE INICIALIZACIÓN
-// ============================================================
-
-/**
- * @brief Configura los pines GPIO asignados a los relés como salidas.
- * @note Inicializa todos los relés en estado apagado (`RELAY_OFF`).
- */
-static void relay_gpio_init(void) {
-    for (int i = 0; i < NUM_RELAYS; i++) {
-        gpio_config_t io_conf = {
-            .pin_bit_mask = (1ULL << relay_gpios[i]),
-            .mode = GPIO_MODE_OUTPUT,
-            .pull_up_en = GPIO_PULLUP_DISABLE,
-            .pull_down_en = GPIO_PULLDOWN_DISABLE,
-            .intr_type = GPIO_INTR_DISABLE
-        };
-        ESP_ERROR_CHECK(gpio_config(&io_conf));
-        gpio_set_level(relay_gpios[i], RELAY_OFF);
-    }
-}
-
-/**
- * @brief Inicializa la unidad ADC1 y el esquema de calibración para el LM35 #1.
- */
-static void lm35_adc1_init(void) {
-    adc_oneshot_unit_init_cfg_t init_config = {
-        .unit_id = ADC_UNIT_1
-    };
-    ESP_ERROR_CHECK(adc_oneshot_new_unit(&init_config, &adc1_handle));
-
-    adc_oneshot_chan_cfg_t config = {
-        .bitwidth = ADC_BITWIDTH_DEFAULT,
-        .atten = ADC_ATTEN_DB_12
-    };
-    ESP_ERROR_CHECK(adc_oneshot_config_channel(adc1_handle, LM35_ADC_CHANNEL, &config));
+static bool adc_calibration_init(adc_unit_t unit, adc_channel_t channel, adc_atten_t atten, adc_cali_handle_t *out_handle)
+{
+    esp_err_t ret = ESP_FAIL;
+    bool calibrated = false;
 
 #if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
     adc_cali_curve_fitting_config_t cali_config = {
-        .unit_id = ADC_UNIT_1,
-        .chan = LM35_ADC_CHANNEL,
-        .atten = ADC_ATTEN_DB_12,
-        .bitwidth = ADC_BITWIDTH_DEFAULT
-    };
-
-    esp_err_t ret = adc_cali_create_scheme_curve_fitting(&cali_config, &adc1_cali_handle);
-    if (ret == ESP_OK) {
-        adc1_calibration_enabled = true;
-        ESP_LOGI(TAG, "LM35 #1: calibracion ADC habilitada");
-    } else {
-        ESP_LOGW(TAG, "LM35 #1: sin calibracion ADC");
-    }
-#endif
-
-    ESP_LOGI(TAG, "LM35 #1 -> GPIO %d / ADC1_CHANNEL8", LM35_GPIO);
-}
-
-/**
- * @brief Inicializa la unidad ADC2 y el esquema de calibración para el LM35 #2.
- */
-static void lm35_adc2_init(void) {
-    adc_oneshot_unit_init_cfg_t init_config = {
-        .unit_id = ADC_UNIT_2
-    };
-    ESP_ERROR_CHECK(adc_oneshot_new_unit(&init_config, &adc2_handle));
-
-    adc_oneshot_chan_cfg_t config = {
+        .unit_id = unit,
+        .chan = channel,
+        .atten = atten,
         .bitwidth = ADC_BITWIDTH_DEFAULT,
-        .atten = ADC_ATTEN_DB_12
     };
-    ESP_ERROR_CHECK(adc_oneshot_config_channel(adc2_handle, LM35_2_ADC_CHANNEL, &config));
-
-#if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
-    adc_cali_curve_fitting_config_t cali_config = {
-        .unit_id = ADC_UNIT_2,
-        .chan = LM35_2_ADC_CHANNEL,
-        .atten = ADC_ATTEN_DB_12,
-        .bitwidth = ADC_BITWIDTH_DEFAULT
-    };
-
-    esp_err_t ret = adc_cali_create_scheme_curve_fitting(&cali_config, &adc2_cali_handle);
+    ret = adc_cali_create_scheme_curve_fitting(&cali_config, out_handle);
     if (ret == ESP_OK) {
-        adc2_calibration_enabled = true;
-        ESP_LOGI(TAG, "LM35 #2: calibracion ADC habilitada");
-    } else {
-        ESP_LOGW(TAG, "LM35 #2: sin calibracion ADC");
+        calibrated = true;
+    }
+#elif ADC_CALI_SCHEME_LINE_FITTING_SUPPORTED
+    adc_cali_line_fitting_config_t cali_config = {
+        .unit_id = unit,
+        .atten = atten,
+        .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    ret = adc_cali_create_scheme_line_fitting(&cali_config, out_handle);
+    if (ret == ESP_OK) {
+        calibrated = true;
     }
 #endif
 
-    ESP_LOGI(TAG, "LM35 #2 -> GPIO %d / ADC2_CHANNEL0", LM35_2_GPIO);
+    if (!calibrated) {
+        ESP_LOGW(TAG, "Calibración eFuse no disponible para ADC unit %d canal %d. Usando estimación de voltaje.", unit + 1, channel);
+    }
+    return calibrated;
 }
 
-/**
- * @brief Inicializa el pin GPIO asignado al sensor DHT11 en modo entrada con Pull-Up.
- */
-static void dht11_init(void) {
-    gpio_config_t io_conf = {
-        .pin_bit_mask = (1ULL << DHT11_GPIO),
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE
+static void init_adc_sensors(void)
+{
+    // 1. Configurar ADC1 para LM35 Disipador (GPIO 9, Canal 8)
+    adc_oneshot_unit_init_cfg_t init_config1 = {
+        .unit_id = LM35_DIS_ADC_UNIT,
     };
-    ESP_ERROR_CHECK(gpio_config(&io_conf));
-    ESP_LOGI(TAG, "DHT11 -> GPIO %d", DHT11_GPIO);
+    ESP_ERROR_CHECK(adc_oneshot_new_unit(&init_config1, &s_adc1_handle));
+
+    adc_oneshot_chan_cfg_t chan_config1 = {
+        .atten = ADC_ATTEN_DB_12,
+        .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    ESP_ERROR_CHECK(adc_oneshot_config_channel(s_adc1_handle, LM35_DIS_ADC_CHANNEL, &chan_config1));
+    adc_calibration_init(LM35_DIS_ADC_UNIT, LM35_DIS_ADC_CHANNEL, ADC_ATTEN_DB_12, &s_adc1_cali_handle);
+
+    // 2. Configurar ADC2 para LM35 Producto (GPIO 11, Canal 0)
+    adc_oneshot_unit_init_cfg_t init_config2 = {
+        .unit_id = LM35_PROD_ADC_UNIT,
+    };
+    ESP_ERROR_CHECK(adc_oneshot_new_unit(&init_config2, &s_adc2_handle));
+
+    adc_oneshot_chan_cfg_t chan_config2 = {
+        .atten = ADC_ATTEN_DB_12,
+        .bitwidth = ADC_BITWIDTH_DEFAULT,
+    };
+    ESP_ERROR_CHECK(adc_oneshot_config_channel(s_adc2_handle, LM35_PROD_ADC_CHANNEL, &chan_config2));
+    adc_calibration_init(LM35_PROD_ADC_UNIT, LM35_PROD_ADC_CHANNEL, ADC_ATTEN_DB_12, &s_adc2_cali_handle);
+
+    ESP_LOGI(TAG, "Sensores ADC LM35 inicializados correctamente.");
 }
 
-// ============================================================
-// FUNCIONES DE CONTROL DE RELÉS
-// ============================================================
+static float read_lm35_temperature(adc_oneshot_unit_handle_t handle, adc_cali_handle_t cali_handle, adc_channel_t channel, bool *out_valid)
+{
+    int total_mv = 0;
+    int valid_samples = 0;
 
-/**
- * @brief Establece el estado de un relé específico.
- * 
- * @param relay Número del relé a controlar (1 a 5).
- * @param state Estado deseado (`true` para encender, `false` para apagar).
- */
-static void relay_set(uint8_t relay, bool state) {
-    if (relay < 1 || relay > NUM_RELAYS) {
-        return;
-    }
-
-    uint8_t index = relay - 1;
-    relay_state[index] = state;
-    gpio_set_level(relay_gpios[index], state ? RELAY_ON : RELAY_OFF);
-
-    ESP_LOGI(TAG, "RELE %d -> %s", relay, state ? "ON" : "OFF");
-}
-
-/**
- * @brief Imprime en la consola de logs el estado actual de todos los relés.
- */
-static void relay_print_status(void) {
-    ESP_LOGI(TAG, "-----------------------------");
-    for (int i = 0; i < NUM_RELAYS; i++) {
-        ESP_LOGI(TAG, "RELE %d: %s", i + 1, relay_state[i] ? "ON" : "OFF");
-    }
-    ESP_LOGI(TAG, "-----------------------------");
-}
-
-// ============================================================
-// TAREAS FREERTOS
-// ============================================================
-
-/**
- * @brief Tarea FreeRTOS encargada de la lógica de conmutación de relés.
- * @details Escucha la cola `relay_queue`. Implementa un interbloqueo mutuo entre el Relé 2 y el Relé 3
- *          (si se enciende uno, apaga automáticamente el otro).
- * @param pvParameters Parámetros de la tarea (no utilizado).
- */
-static void relay_task(void *pvParameters) {
-    relay_command_t command;
-
-    while (1) {
-        if (xQueueReceive(relay_queue, &command, portMAX_DELAY) == pdTRUE) {
-            uint8_t relay = command.relay;
-
-            if (relay < 1 || relay > NUM_RELAYS) {
-                continue;
-            }
-
-            // Lógica con exclusión para Relé 2 y Relé 3
-            if (relay == 2) {
-                if (!relay_state[1]) {
-                    relay_set(3, false); // Apagar relé 3
-                    relay_set(2, true);  // Encender relé 2
-                } else {
-                    relay_set(2, false); // Apagar relé 2
-                }
-            } else if (relay == 3) {
-                if (!relay_state[2]) {
-                    relay_set(2, false); // Apagar relé 2
-                    relay_set(3, true);  // Encender relé 3
-                } else {
-                    relay_set(3, false); // Apagar relé 3
+    for (int i = 0; i < LM35_AVG_SAMPLES; i++) {
+        int raw = 0;
+        esp_err_t err = adc_oneshot_read(handle, channel, &raw);
+        if (err == ESP_OK) {
+            int voltage_mv = 0;
+            if (cali_handle != NULL) {
+                if (adc_cali_raw_to_voltage(cali_handle, raw, &voltage_mv) == ESP_OK) {
+                    total_mv += voltage_mv;
+                    valid_samples++;
                 }
             } else {
-                // Relés 1, 4 y 5: Conmutación normal (toggle)
-                relay_set(relay, !relay_state[relay - 1]);
+                // Cálculo aproximado: Rango ~0 a 3100 mV en 12 bits (4095)
+                voltage_mv = (int)((float)raw * 3100.0f / 4095.0f);
+                total_mv += voltage_mv;
+                valid_samples++;
+            }
+        }
+        esp_rom_delay_us(500);
+    }
+
+    if (valid_samples == 0) {
+        if (out_valid) *out_valid = false;
+        return 0.0f;
+    }
+
+    if (out_valid) *out_valid = true;
+    float avg_mv = (float)total_mv / valid_samples;
+    // El sensor LM35 entrega exactamente 10 mV por cada grado Celsius (ej. 250 mV = 25.0 °C)
+    float temp_c = avg_mv / 10.0f;
+    return temp_c;
+}
+
+// ==============================================================================
+// FUNCIONES DE CONTROL DE RELÉS
+// ==============================================================================
+
+static void init_relays(void)
+{
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << RELAY_1_GPIO) |
+                        (1ULL << RELAY_2_GPIO) |
+                        (1ULL << RELAY_3_GPIO) |
+                        (1ULL << RELAY_4_GPIO) |
+                        (1ULL << RELAY_5_GPIO),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io_conf);
+
+    // Todos los relés apagados al inicio
+    gpio_set_level(RELAY_1_GPIO, RELAY_OFF);
+    gpio_set_level(RELAY_2_GPIO, RELAY_OFF);
+    gpio_set_level(RELAY_3_GPIO, RELAY_OFF);
+    gpio_set_level(RELAY_4_GPIO, RELAY_OFF);
+    gpio_set_level(RELAY_5_GPIO, RELAY_OFF);
+
+    ESP_LOGI(TAG, "5 Relés inicializados en estado APAGADO (Active LOW).");
+}
+
+static void apply_relay_states(const system_state_t *st)
+{
+    gpio_set_level(RELAY_1_GPIO, st->dis_on   ? RELAY_ON : RELAY_OFF);
+    gpio_set_level(RELAY_2_GPIO, st->pel_on   ? RELAY_ON : RELAY_OFF);
+    gpio_set_level(RELAY_3_GPIO, st->rad_on   ? RELAY_ON : RELAY_OFF);
+    gpio_set_level(RELAY_4_GPIO, st->v_des_on ? RELAY_ON : RELAY_OFF);
+    gpio_set_level(RELAY_5_GPIO, st->hum_on   ? RELAY_ON : RELAY_OFF);
+}
+
+// ==============================================================================
+// COMUNICACIÓN UART
+// ==============================================================================
+
+static void init_uart_ports(void)
+{
+    // UART1: Hacia pantalla RP2040 (Pin Físico 2 / GP1 RX)
+    uart_config_t uart_display_cfg = {
+        .baud_rate = UART_DISPLAY_BAUD,
+        .data_bits = UART_DATA_8_BITS,
+        .parity    = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+    ESP_ERROR_CHECK(uart_param_config(UART_DISPLAY_PORT, &uart_display_cfg));
+    ESP_ERROR_CHECK(uart_set_pin(UART_DISPLAY_PORT, UART_DISPLAY_TX_GPIO, UART_DISPLAY_RX_GPIO, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+    ESP_ERROR_CHECK(uart_driver_install(UART_DISPLAY_PORT, 1024, 1024, 0, NULL, 0));
+
+    // UART0: Consola de usuario / PC (COM17)
+    uart_config_t uart_cli_cfg = {
+        .baud_rate = UART_CLI_BAUD,
+        .data_bits = UART_DATA_8_BITS,
+        .parity    = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+    ESP_ERROR_CHECK(uart_param_config(UART_CLI_PORT, &uart_cli_cfg));
+    ESP_ERROR_CHECK(uart_driver_install(UART_CLI_PORT, 1024, 0, 0, NULL, 0));
+
+    ESP_LOGI(TAG, "UARTs configurados. UART1 TX: GPIO %d a %d baudios.", UART_DISPLAY_TX_GPIO, UART_DISPLAY_BAUD);
+}
+
+// ==============================================================================
+// TAREA 1: LECTURA DE SENSORES
+// ==============================================================================
+
+static void sensors_task(void *pvParameters)
+{
+    ESP_LOGI(TAG, "Iniciando tarea de sensores (DHT11 en GPIO %d, LM35s en GPIO 9 y 11)...", DHT11_GPIO);
+    dht11_init(DHT11_GPIO);
+
+    dht11_data_t dht_data;
+
+    while (1) {
+        // 1. Lectura de DHT11 (Temperatura y Humedad Ambiente)
+        esp_err_t dht_err = dht11_read(DHT11_GPIO, &dht_data);
+
+        // 2. Lectura de LM35 Disipador y Producto
+        bool dis_valid = false;
+        bool prod_valid = false;
+        float t_dis_val  = read_lm35_temperature(s_adc1_handle, s_adc1_cali_handle, LM35_DIS_ADC_CHANNEL, &dis_valid);
+        float t_prod_val = read_lm35_temperature(s_adc2_handle, s_adc2_cali_handle, LM35_PROD_ADC_CHANNEL, &prod_valid);
+
+        // 3. Actualizar estado compartido protegido por mutex
+        if (xSemaphoreTake(g_state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            if (dht_err == ESP_OK) {
+                g_state.t_amb = dht_data.temperature;
+                g_state.h_amb = dht_data.humidity;
+                g_state.dht_valid = true;
+            } else {
+                g_state.dht_valid = false;
             }
 
-            relay_print_status();
+            if (dis_valid) {
+                g_state.t_dis = t_dis_val;
+                g_state.lm35_dis_valid = true;
+            }
+
+            if (prod_valid) {
+                g_state.t_prod = t_prod_val;
+                g_state.lm35_prod_valid = true;
+            }
+
+            // ==================================================================
+            // VERIFICACIÓN INMEDIATA DE SEGURIDAD (PROTECCIÓN DE CELDA PELTIER)
+            // Si la temperatura del disipador de la peltier supera los 50°C en
+            // cualquier momento, la celda se debe apagar de manera instantánea.
+            // ==================================================================
+            if (g_state.t_dis >= PELTIER_MAX_SAFE_TEMP) {
+                if (!g_state.peltier_overheat_cutoff) {
+                    ESP_LOGE(TAG, "¡ALERTA CRÍTICA DE SEGURIDAD! T_DIS = %.1f °C superó los 50.0 °C. "
+                                  "Apagando celda Peltier y forzando ventilación de disipador.", g_state.t_dis);
+                }
+                g_state.peltier_overheat_cutoff = true;
+                g_state.pel_on = false; // Celda Peltier APAGADA INMEDIATAMENTE
+                g_state.dis_on = true;  // Forzar refrigeración activa del disipador
+                apply_relay_states(&g_state);
+            } else if (g_state.peltier_overheat_cutoff && g_state.t_dis <= PELTIER_RECOVER_TEMP) {
+                // Recuperación tras disiparse el calor
+                g_state.peltier_overheat_cutoff = false;
+                ESP_LOGI(TAG, "Seguridad Peltier restablecida: T_DIS = %.1f °C descendió por debajo de %.1f °C.",
+                         g_state.t_dis, PELTIER_RECOVER_TEMP);
+            }
+
+            xSemaphoreGive(g_state_mutex);
         }
+
+        // El sensor DHT11 requiere al menos 1.5 - 2 segundos entre lecturas consecutivas
+        vTaskDelay(pdMS_TO_TICKS(2000));
     }
 }
 
-/**
- * @brief Tarea FreeRTOS para procesar la entrada serial del usuario.
- * @details Interpreta comandos que comienzan con ':' seguido de un número del 1 al 5 (ej. `:1`)
- *          y encola la instrucción para `relay_task`.
- * @param pvParameters Parámetros de la tarea (no utilizado).
- */
-static void serial_task(void *pvParameters) {
-    char command[32];
-    int index = 0;
+// ==============================================================================
+// TAREA 2: LÓGICA DE CONTROL AMBIENTAL
+// ==============================================================================
+
+static void control_task(void *pvParameters)
+{
+    ESP_LOGI(TAG, "Iniciando tarea de control ambiental...");
 
     while (1) {
-        int c = getchar();
+        if (xSemaphoreTake(g_state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
 
-        if (c == EOF) {
-            vTaskDelay(pdMS_TO_TICKS(10));
-            continue;
-        }
+            // ------------------------------------------------------------------
+            // 1. CONTROL DE TEMPERATURA
+            // Actuadores: Rele 1 (DIS), Rele 2 (PEL), Rele 3 (RAD)
+            // ------------------------------------------------------------------
+            if (g_state.temp_control_enabled) {
+                float temp_error = g_state.t_amb - g_state.target_temp;
 
-        if (c == '\n' || c == '\r') {
-            if (index == 0) {
-                continue;
-            }
+                if (temp_error > TEMP_HYSTERESIS) {
+                    // Temperatura ambiente mayor a la deseada -> REFRIGERAR
+                    g_state.rad_on = false; // Apagar calefactor
 
-            command[index] = '\0';
-            ESP_LOGI(TAG, "Comando recibido: %s", command);
+                    if (!g_state.peltier_overheat_cutoff) {
+                        // Si el disipador está seguro (<50°C), encender refrigeración y celda peltier
+                        g_state.dis_on = true; // Rele 1: Refrigeración peltier
+                        g_state.pel_on = true; // Rele 2: Celda peltier
+                    } else {
+                        // Disipador sobrecalentado: Celda apagada, disipador encendido para enfriar
+                        g_state.pel_on = false;
+                        g_state.dis_on = true;
+                    }
+                } else if (temp_error < -TEMP_HYSTERESIS) {
+                    // Temperatura ambiente menor a la deseada -> CALEFACCIONAR
+                    g_state.pel_on = false; // Apagar celda peltier
+                    g_state.rad_on = true;  // Encender calefactor
 
-            if (command[0] == ':' && index >= 2) {
-                int relay = atoi(&command[1]);
-
-                if (relay >= 1 && relay <= 5) {
-                    relay_command_t relay_command = {
-                        .relay = (uint8_t)relay
-                    };
-
-                    if (xQueueSend(relay_queue, &relay_command, pdMS_TO_TICKS(100)) != pdTRUE) {
-                        ESP_LOGW(TAG, "Cola de reles llena");
+                    // El disipador puede apagarse si ya está frío y no está sobrecalentado
+                    if (g_state.t_dis < 40.0f && !g_state.peltier_overheat_cutoff) {
+                        g_state.dis_on = false;
                     }
                 } else {
-                    ESP_LOGW(TAG, "Rele invalido");
+                    // Dentro del rango de consigna (banda muerta alcanzada)
+                    g_state.pel_on = false;
+                    g_state.rad_on = false;
+                    if (g_state.t_dis < 40.0f && !g_state.peltier_overheat_cutoff) {
+                        g_state.dis_on = false;
+                    }
                 }
             } else {
-                ESP_LOGW(TAG, "Use :1 hasta :5");
+                // Control de temperatura no activo
+                g_state.pel_on = false;
+                g_state.rad_on = false;
+                if (g_state.t_dis < 40.0f && !g_state.peltier_overheat_cutoff) {
+                    g_state.dis_on = false;
+                }
             }
 
-            index = 0;
-        } else {
-            if (index < sizeof(command) - 1) {
-                command[index++] = (char)c;
+            // ------------------------------------------------------------------
+            // 2. CONTROL DE HUMEDAD
+            // Actuadores: Rele 4 (V_DES), Rele 5 (HUM)
+            // ------------------------------------------------------------------
+            if (g_state.hum_control_enabled) {
+                float hum_error = g_state.h_amb - g_state.target_hum;
+
+                if (hum_error > HUM_HYSTERESIS) {
+                    // Humedad ambiente mayor a la deseada -> DESHUMIDIFICAR
+                    g_state.v_des_on = true;  // Rele 4: Ventilador deshumidificador ON
+                    g_state.hum_on   = false; // Rele 5: Atomizadores ultrasónicos OFF
+                } else if (hum_error < -HUM_HYSTERESIS) {
+                    // Humedad ambiente menor a la deseada -> HUMIDIFICAR
+                    g_state.v_des_on = false; // Rele 4: Ventilador deshumidificador OFF
+                    g_state.hum_on   = true;  // Rele 5: Atomizadores ultrasónicos ON
+                } else {
+                    // Dentro de la banda muerta
+                    g_state.v_des_on = false;
+                    g_state.hum_on   = false;
+                }
             } else {
-                index = 0;
-                ESP_LOGW(TAG, "Comando demasiado largo");
+                // Control de humedad no activo
+                g_state.v_des_on = false;
+                g_state.hum_on   = false;
             }
+
+            // ------------------------------------------------------------------
+            // 3. SEGURIDAD SUPREMA: APLICACIÓN INCONDICIONAL
+            // ------------------------------------------------------------------
+            if (g_state.peltier_overheat_cutoff) {
+                g_state.pel_on = false; // Celda peltier forzada a apagado
+                g_state.dis_on = true;  // Refrigeración activa para salvar la celda
+            }
+
+            // Actualizar salidas físicas a los relés
+            apply_relay_states(&g_state);
+
+            xSemaphoreGive(g_state_mutex);
         }
+
+        vTaskDelay(pdMS_TO_TICKS(500));
     }
 }
 
-/**
- * @brief Tarea FreeRTOS para la lectura periódica de los dos sensores LM35.
- * @details Lee los valores raw del ADC, aplica conversión o calibración a mV y calcula
- *          la temperatura basada en la escala del sensor (10 mV/°C).
- * @param pvParameters Parámetros de la tarea (no utilizado).
- */
-static void lm35_task(void *pvParameters) {
-    int raw1, raw2;
-    int voltage1_mv, voltage2_mv;
+// ==============================================================================
+// TAREA 3: ENVÍO DE TRAMAS UART AL RP2040 (Comand.md / Display)
+// ==============================================================================
+
+static void display_task(void *pvParameters)
+{
+    ESP_LOGI(TAG, "Iniciando tarea de visualización (Envío a RP2040 por UART1 a 115200)...");
+    char tx_buffer[160];
 
     while (1) {
-        esp_err_t result1 = adc_oneshot_read(adc1_handle, LM35_ADC_CHANNEL, &raw1);
-        esp_err_t result2 = adc_oneshot_read(adc2_handle, LM35_2_ADC_CHANNEL, &raw2);
+        system_state_t snap;
+        if (xSemaphoreTake(g_state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            snap = g_state;
+            xSemaphoreGive(g_state_mutex);
 
-        // --- Procesar LM35 #1 ---
-        if (result1 == ESP_OK) {
-            if (adc1_calibration_enabled) {
-                adc_cali_raw_to_voltage(adc1_cali_handle, raw1, &voltage1_mv);
-            } else {
-                voltage1_mv = (raw1 * 3300) / 4095;
+            // Formatear trama compatible exactamente con Comand.md y el intérprete del RP2040:
+            // T_AMB, H_AMB, T_PROD, T_DIS, DIS, PEL, RAD, V_DES, HUM
+            int len = snprintf(tx_buffer, sizeof(tx_buffer),
+                "T_AMB=%.1f, H_AMB=%.1f, T_PROD=%.1f, T_DIS=%.1f, DIS=%s, PEL=%s, RAD=%s, V_DES=%s, HUM=%s\r\n",
+                snap.t_amb,
+                snap.h_amb,
+                snap.t_prod,
+                snap.t_dis,
+                snap.dis_on   ? "ON" : "OFF",
+                snap.pel_on   ? "ON" : "OFF",
+                snap.rad_on   ? "ON" : "OFF",
+                snap.v_des_on ? "ON" : "OFF",
+                snap.hum_on   ? "ON" : "OFF"
+            );
+
+            if (len > 0) {
+                uart_write_bytes(UART_DISPLAY_PORT, tx_buffer, len);
             }
-            float temperature1 = voltage1_mv / 10.0f;
-            ESP_LOGI(TAG, "LM35 #1 -> ADC: %d | %d mV | %.2f C", raw1, voltage1_mv, temperature1);
-        } else {
-            ESP_LOGE(TAG, "Error leyendo LM35 #1");
         }
 
-        // --- Procesar LM35 #2 ---
-        if (result2 == ESP_OK) {
-            if (adc2_calibration_enabled) {
-                adc_cali_raw_to_voltage(adc2_cali_handle, raw2, &voltage2_mv);
-            } else {
-                voltage2_mv = (raw2 * 3300) / 4095;
+        // Enviar actualización a la pantalla cada 1 segundo
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
+// ==============================================================================
+// PARSER Y COMANDOS DE CONSOLA DE USUARIO (COM17)
+// ==============================================================================
+
+static void print_system_status(void)
+{
+    system_state_t s;
+    if (xSemaphoreTake(g_state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        s = g_state;
+        xSemaphoreGive(g_state_mutex);
+
+        printf("\r\n+================== ESTADO DEL SISTEMA AMBIENTAL ==================+\r\n");
+        printf("| VARIABLES MEDIDAS:\r\n");
+        printf("|   - Temp. Ambiente (DHT11) : %5.1f °C  [%s]\r\n", s.t_amb, s.dht_valid ? "OK" : "TIMEOUT");
+        printf("|   - Hum. Ambiente  (DHT11) : %5.1f %%   [%s]\r\n", s.h_amb, s.dht_valid ? "OK" : "TIMEOUT");
+        printf("|   - Temp. Producto (LM35#2): %5.1f °C  [%s]\r\n", s.t_prod, s.lm35_prod_valid ? "OK" : "ERROR");
+        printf("|   - Temp. Disipador(LM35#1): %5.1f °C  [%s]\r\n", s.t_dis, s.lm35_dis_valid ? "OK" : "ERROR");
+        printf("+------------------------------------------------------------------+\r\n");
+        printf("| CONSIGNAS DE CONTROL:\r\n");
+        if (s.temp_control_enabled) {
+            printf("|   - Temperatura Objetivo   : %5.1f °C  [CONTROL ACTIVO]\r\n", s.target_temp);
+        } else {
+            printf("|   - Temperatura Objetivo   : --.- °C  [INACTIVO]\r\n");
+        }
+        if (s.hum_control_enabled) {
+            printf("|   - Humedad Objetivo       : %5.1f %%   [CONTROL ACTIVO]\r\n", s.target_hum);
+        } else {
+            printf("|   - Humedad Objetivo       : --.- %%   [INACTIVO]\r\n");
+        }
+        printf("+------------------------------------------------------------------+\r\n");
+        printf("| ESTADO DE ACTUADORES (RELÉS):\r\n");
+        printf("|   - Relé 1 [DIS]   Refrig. Peltier     : %s\r\n", s.dis_on   ? "ENCENDIDO [ON] " : "APAGADO   [OFF]");
+        printf("|   - Relé 2 [PEL]   Celda Peltier       : %s\r\n", s.pel_on   ? "ENCENDIDO [ON] " : "APAGADO   [OFF]");
+        printf("|   - Relé 3 [RAD]   Calefactor          : %s\r\n", s.rad_on   ? "ENCENDIDO [ON] " : "APAGADO   [OFF]");
+        printf("|   - Relé 4 [V_DES] Ventilador Deshum.  : %s\r\n", s.v_des_on ? "ENCENDIDO [ON] " : "APAGADO   [OFF]");
+        printf("|   - Relé 5 [HUM]   Humidificadores     : %s\r\n", s.hum_on   ? "ENCENDIDO [ON] " : "APAGADO   [OFF]");
+        printf("+------------------------------------------------------------------+\r\n");
+        printf("| SEGURIDAD DISIPADOR PELTIER (Máx 50°C): %s\r\n",
+               s.peltier_overheat_cutoff ? "¡¡ALERTA!! SOBRETEMPERATURA (>50°C)" : "NORMAL (SEGURO)");
+        printf("+==================================================================+\r\n\r\n");
+    }
+}
+
+static void print_help(void)
+{
+    printf("\r\n+----------------------- AYUDA DE COMANDOS ------------------------+\r\n");
+    printf("| Ingrese valores de consigna siguiendo estos formatos:            |\r\n");
+    printf("|   H:25, T:35  -> Ajusta Humedad a 25%% y Temperatura a 35°C       |\r\n");
+    printf("|   T:35, H:25  -> Ajusta Temperatura a 35°C y Humedad a 25%%       |\r\n");
+    printf("|   T:28        -> Ajusta solo Temperatura a 28°C                  |\r\n");
+    printf("|   H:60        -> Ajusta solo Humedad a 60%%                       |\r\n");
+    printf("|   STATUS      -> Muestra el estado completo de sensores y relés   |\r\n");
+    printf("|   STOP        -> Apaga todos los actuadores y detiene el control |\r\n");
+    printf("|   HELP        -> Muestra este menú                               |\r\n");
+    printf("+------------------------------------------------------------------+\r\n\r\n");
+}
+
+static void process_user_input_line(char *line)
+{
+    // Eliminar espacios iniciales y finales
+    while (*line == ' ' || *line == '\t') line++;
+    int len = strlen(line);
+    while (len > 0 && (line[len - 1] == ' ' || line[len - 1] == '\r' || line[len - 1] == '\n' || line[len - 1] == '\t')) {
+        line[len - 1] = '\0';
+        len--;
+    }
+
+    if (len == 0) return;
+
+    // Convertir comando a mayúsculas para comparar palabras clave
+    char upper[64];
+    int copy_len = len < 63 ? len : 63;
+    for (int i = 0; i < copy_len; i++) {
+        upper[i] = toupper((unsigned char)line[i]);
+    }
+    upper[copy_len] = '\0';
+
+    if (strcmp(upper, "STATUS") == 0 || strcmp(upper, "ESTADO") == 0) {
+        print_system_status();
+        return;
+    }
+    if (strcmp(upper, "HELP") == 0 || strcmp(upper, "AYUDA") == 0 || strcmp(upper, "?") == 0) {
+        print_help();
+        return;
+    }
+    if (strcmp(upper, "STOP") == 0 || strcmp(upper, "PARAR") == 0) {
+        if (xSemaphoreTake(g_state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            g_state.temp_control_enabled = false;
+            g_state.hum_control_enabled = false;
+            g_state.dis_on = false;
+            g_state.pel_on = false;
+            g_state.rad_on = false;
+            g_state.v_des_on = false;
+            g_state.hum_on = false;
+            apply_relay_states(&g_state);
+            xSemaphoreGive(g_state_mutex);
+        }
+        printf("\r\n[CONTROL]: Sistema DETENIDO por usuario. Todos los relés apagados.\r\n\r\n");
+        return;
+    }
+
+    // Parseo de los formatos: H:25, T:35 | T:35, H:25 | T:35 | H:25
+    bool found_temp = false;
+    bool found_hum = false;
+    float new_temp = 0.0f;
+    float new_hum = 0.0f;
+
+    const char *p = line;
+    while (*p != '\0') {
+        if ((*p == 'T' || *p == 't') && *(p + 1) == ':') {
+            p += 2;
+            while (*p == ' ') p++;
+            char *endptr;
+            float val = strtof(p, &endptr);
+            if (endptr != p) {
+                new_temp = val;
+                found_temp = true;
+                p = endptr;
+                continue;
             }
-            float temperature2 = voltage2_mv / 10.0f;
-            ESP_LOGI(TAG, "LM35 #2 -> ADC: %d | %d mV | %.2f C", raw2, voltage2_mv, temperature2);
-        } else {
-            ESP_LOGE(TAG, "Error leyendo LM35 #2");
+        } else if ((*p == 'H' || *p == 'h') && *(p + 1) == ':') {
+            p += 2;
+            while (*p == ' ') p++;
+            char *endptr;
+            float val = strtof(p, &endptr);
+            if (endptr != p) {
+                new_hum = val;
+                found_hum = true;
+                p = endptr;
+                continue;
+            }
+        }
+        p++;
+    }
+
+    if (!found_temp && !found_hum) {
+        printf("\r\n[ERROR]: Formato no reconocido: \"%s\".\r\n", line);
+        printf("Ejemplo de formato: H:25, T:35  o  T:35  o  H:25 (Escribe 'HELP' para ver opciones)\r\n\r\n");
+        return;
+    }
+
+    // Validar rangos físicos lógicos
+    if (found_temp && (new_temp < -10.0f || new_temp > 60.0f)) {
+        printf("\r\n[ADVERTENCIA]: Temperatura objetivo fuera de rango razonable (-10 a 60 °C): %.1f °C. Descartada.\r\n\r\n", new_temp);
+        found_temp = false;
+    }
+
+    if (found_hum && (new_hum < 5.0f || new_hum > 95.0f)) {
+        printf("\r\n[ADVERTENCIA]: Humedad objetivo fuera de rango razonable (5 a 95 %%): %.1f %%. Descartada.\r\n\r\n", new_hum);
+        found_hum = false;
+    }
+
+    // Aplicar consignas al estado del sistema
+    if (found_temp || found_hum) {
+        if (xSemaphoreTake(g_state_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            if (found_temp) {
+                g_state.target_temp = new_temp;
+                g_state.temp_control_enabled = true;
+            }
+            if (found_hum) {
+                g_state.target_hum = new_hum;
+                g_state.hum_control_enabled = true;
+            }
+            xSemaphoreGive(g_state_mutex);
         }
 
-        vTaskDelay(pdMS_TO_TICKS(LM35_INTERVAL_MS));
+        printf("\r\n>>> [OK] Consignas actualizadas con éxito:\r\n");
+        if (found_temp) {
+            printf("    * Temperatura Objetivo: %.1f °C  [CONTROL TEMPERATURA ACTIVADO]\r\n", new_temp);
+        }
+        if (found_hum) {
+            printf("    * Humedad Objetivo    : %.1f %%   [CONTROL HUMEDAD ACTIVADO]\r\n", new_hum);
+        }
+        printf("\r\n");
     }
 }
 
-// ============================================================
-// FUNCIONES AUXILIARES SENSOR DHT11
-// ============================================================
+// ==============================================================================
+// TAREA 4: INTERACCIÓN DE USUARIO POR SERIAL (COM17)
+// ==============================================================================
 
-/**
- * @brief Espera hasta que el pin del DHT11 alcance un nivel lógico específico o expire el tiempo.
- * 
- * @param level Nivel lógico esperado (0 o 1).
- * @param timeout_us Tiempo límite de espera en microsegundos.
- * @return `true` si el nivel cambió antes del timeout, `false` si expiró el tiempo.
- */
-static bool dht11_wait_for_level(int level, uint32_t timeout_us) {
-    uint32_t elapsed = 0;
-    while (gpio_get_level(DHT11_GPIO) != level) {
-        esp_rom_delay_us(1);
-        elapsed++;
-        if (elapsed >= timeout_us) {
-            return false;
-        }
-    }
-    return true;
-}
+static void cli_task(void *pvParameters)
+{
+    printf("\r\n");
+    printf("===============================================================\r\n");
+    printf("   SISTEMA DE CONTROL AMBIENTAL ESP32-S3 WROOM N16R8 (FreeRTOS)\r\n");
+    printf("===============================================================\r\n");
+    printf("Ingrese consignas con formato: H:25, T:35  o  T:35  o  H:25\r\n");
+    printf("Comandos disponibles: STATUS, STOP, HELP\r\n");
+    printf("Visualización TFT: Tramas automáticas emitidas por UART1 (GP17).\r\n");
+    printf("---------------------------------------------------------------\r\n\r\n");
 
-/**
- * @brief Lee los datos de humedad y temperatura del sensor DHT11 usando protocolo One-Wire por software.
- * 
- * @param[out] humidity Puntero donde se almacenará el valor de la humedad relativa (%).
- * @param[out] temperature Puntero donde se almacenará el valor de la temperatura (°C).
- * @return `true` si la lectura y el checksum fueron exitosos, `false` en caso de error.
- */
-static bool dht11_read(float *humidity, float *temperature) {
-    uint8_t data[5] = {0, 0, 0, 0, 0};
-
-    // Señal de inicio (Start Signal)
-    gpio_set_direction(DHT11_GPIO, GPIO_MODE_OUTPUT);
-    gpio_set_level(DHT11_GPIO, 0);
-    vTaskDelay(pdMS_TO_TICKS(20)); // Mantener LOW durante ~18-20 ms
-
-    gpio_set_level(DHT11_GPIO, 1);
-    esp_rom_delay_us(30);
-
-    // Liberar línea para recibir datos
-    gpio_set_direction(DHT11_GPIO, GPIO_MODE_INPUT);
-
-    // Respuesta del sensor (ACK)
-    if (!dht11_wait_for_level(0, 100) || 
-        !dht11_wait_for_level(1, 100) || 
-        !dht11_wait_for_level(0, 100)) {
-        return false;
-    }
-
-    // Lectura de los 40 bits de datos
-    for (int i = 0; i < 40; i++) {
-        if (!dht11_wait_for_level(1, 100)) {
-            return false;
-        }
-
-        esp_rom_delay_us(40); // Muestreo a los 40us para determinar bit 0 o bit 1
-        int level = gpio_get_level(DHT11_GPIO);
-
-        int byte_index = i / 8;
-        int bit_index = 7 - (i % 8);
-
-        if (level == 1) {
-            data[byte_index] |= (1 << bit_index);
-        }
-
-        if (!dht11_wait_for_level(0, 100)) {
-            return false;
-        }
-    }
-
-    // Verificación de Checksum
-    uint8_t checksum = data[0] + data[1] + data[2] + data[3];
-    if (checksum != data[4]) {
-        ESP_LOGW(TAG, "DHT11 checksum incorrecto");
-        return false;
-    }
-
-    // Asignación de datos parseados
-    *humidity = data[0] + (data[1] / 10.0f);
-    *temperature = data[2] + (data[3] / 10.0f);
-
-    return true;
-}
-
-/**
- * @brief Tarea FreeRTOS para la lectura periódica del sensor DHT11.
- * @param pvParameters Parámetros de la tarea (no utilizado).
- */
-static void dht11_task(void *pvParameters) {
-    float humidity;
-    float temperature;
+    char line_buf[128];
+    int line_idx = 0;
+    uint8_t ch = 0;
 
     while (1) {
-        if (dht11_read(&humidity, &temperature)) {
-            ESP_LOGI(TAG, "DHT11 -> Temperatura: %.1f C | Humedad: %.1f %%", temperature, humidity);
-        } else {
-            ESP_LOGW(TAG, "DHT11 -> Error de lectura");
-        }
+        int read_len = uart_read_bytes(UART_CLI_PORT, &ch, 1, pdMS_TO_TICKS(50));
+        if (read_len > 0) {
+            // Eco en terminal
+            uart_write_bytes(UART_CLI_PORT, (const char *)&ch, 1);
 
-        vTaskDelay(pdMS_TO_TICKS(DHT11_INTERVAL_MS));
+            if (ch == '\r' || ch == '\n') {
+                uart_write_bytes(UART_CLI_PORT, "\r\n", 2);
+                line_buf[line_idx] = '\0';
+                if (line_idx > 0) {
+                    process_user_input_line(line_buf);
+                    line_idx = 0;
+                }
+            } else if (ch == '\b' || ch == 127) { // Backspace
+                if (line_idx > 0) {
+                    line_idx--;
+                    uart_write_bytes(UART_CLI_PORT, " \b", 2);
+                }
+            } else if (line_idx < sizeof(line_buf) - 1) {
+                line_buf[line_idx++] = (char)ch;
+            }
+        }
     }
 }
 
-// ============================================================
-// PUNTO DE ENTRADA PRINCIPAL
-// ============================================================
+// ==============================================================================
+// APP_MAIN
+// ==============================================================================
 
-/**
- * @brief Función de entrada principal de la aplicación.
- * @details Inicializa los periféricos, crea la cola FreeRTOS y arranca las 4 tareas
- *          concurrentes (relés, puerto serie, LM35 y DHT11).
- */
-void app_main(void) {
-    ESP_LOGI(TAG, "==========================================");
-    ESP_LOGI(TAG, " ESP32-S3 - SISTEMA DE CONTROL");
-    ESP_LOGI(TAG, " ESP-IDF + FreeRTOS");
-    ESP_LOGI(TAG, "==========================================");
+static void mqtts_telemetry_task(void *pvParameters)
+{
+    char json_buf[384];
+    while (1) {
+        if (mqtts_is_connected()) {
+            system_state_t s;
+            xSemaphoreTake(g_state_mutex, portMAX_DELAY);
+            s = g_state;
+            xSemaphoreGive(g_state_mutex);
 
-    // Inicialización de hardware
-    relay_gpio_init();
-    lm35_adc1_init();
-    lm35_adc2_init();
-    dht11_init();
+            snprintf(json_buf, sizeof(json_buf),
+                     "{\"t_amb\":%.2f,\"h_amb\":%.2f,\"t_dis\":%.2f,\"t_prod\":%.2f,"
+                     "\"dht_ok\":%s,\"dis_ok\":%s,\"prod_ok\":%s,"
+                     "\"target_temp\":%.2f,\"temp_ctrl\":%s,"
+                     "\"target_hum\":%.2f,\"hum_ctrl\":%s,"
+                     "\"relays\":{\"dis\":%s,\"pel\":%s,\"rad\":%s,\"v_des\":%s,\"hum\":%s},"
+                     "\"overheat\":%s}",
+                     s.t_amb, s.h_amb, s.t_dis, s.t_prod,
+                     s.dht_valid ? "true" : "false",
+                     s.lm35_dis_valid ? "true" : "false",
+                     s.lm35_prod_valid ? "true" : "false",
+                     s.target_temp, s.temp_control_enabled ? "true" : "false",
+                     s.target_hum, s.hum_control_enabled ? "true" : "false",
+                     s.dis_on ? "true" : "false",
+                     s.pel_on ? "true" : "false",
+                     s.rad_on ? "true" : "false",
+                     s.v_des_on ? "true" : "false",
+                     s.hum_on ? "true" : "false",
+                     s.peltier_overheat_cutoff ? "true" : "false");
 
-    // Creación de colas
-    relay_queue = xQueueCreate(10, sizeof(relay_command_t));
-    if (relay_queue == NULL) {
-        ESP_LOGE(TAG, "ERROR creando cola");
-        return;
+            mqtts_publish_telemetry(json_buf);
+        }
+        vTaskDelay(pdMS_TO_TICKS(2000));
     }
+}
 
-    // Creación de tareas
-    if (xTaskCreate(relay_task, "relay_task", 4096, NULL, 5, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "ERROR creando relay_task");
-        return;
-    }
+void app_main(void)
+{
+    ESP_LOGI(TAG, "Iniciando Sistema de Control Ambiental ESP32-S3...");
 
-    if (xTaskCreate(serial_task, "serial_task", 4096, NULL, 4, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "ERROR creando serial_task");
-        return;
-    }
+    // 1. Crear mutex de estado
+    g_state_mutex = xSemaphoreCreateMutex();
+    assert(g_state_mutex != NULL);
 
-    if (xTaskCreate(lm35_task, "lm35_task", 4096, NULL, 3, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "ERROR creando lm35_task");
-        return;
-    }
+    // 2. Inicializar periféricos
+    init_relays();
+    init_adc_sensors();
+    init_uart_ports();
 
-    if (xTaskCreate(dht11_task, "dht11_task", 4096, NULL, 3, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "ERROR creando dht11_task");
-        return;
-    }
+    // 3. Crear tareas FreeRTOS
+    // Tarea de lectura periódica de sensores (DHT11, LM35s)
+    xTaskCreatePinnedToCore(sensors_task, "sensors_task", 4096, NULL, 5, NULL, 1);
 
-    // Resumen del sistema
-    ESP_LOGI(TAG, "Sistema iniciado correctamente");
-    ESP_LOGI(TAG, "RELES: GPIO 35, 36, 37, 38, 39");
-    ESP_LOGI(TAG, "LM35 #1: GPIO 9");
-    ESP_LOGI(TAG, "LM35 #2: GPIO 11");
-    ESP_LOGI(TAG, "DHT11: GPIO 10");
-    ESP_LOGI(TAG, "Comandos: :1 hasta :5");
+    // Tarea de lazo de control ambiental
+    xTaskCreatePinnedToCore(control_task, "control_task", 4096, NULL, 4, NULL, 1);
+
+    // Tarea de transmisión hacia la pantalla RP2040 (UART1)
+    xTaskCreatePinnedToCore(display_task, "display_task", 4096, NULL, 3, NULL, 0);
+
+    // Tarea de consola e interacción de usuario (UART0 / COM17)
+    xTaskCreatePinnedToCore(cli_task, "cli_task", 4096, NULL, 3, NULL, 0);
+
+    // 4. Iniciar Wi-Fi + Cliente MQTTS (mTLS hacia Raspberry Pi 4) y telemetría
+    mqtts_client_start(process_user_input_line);
+    xTaskCreatePinnedToCore(mqtts_telemetry_task, "mqtts_telem", 4096, NULL, 3, NULL, 0);
+
+    ESP_LOGI(TAG, "Todas las tareas de FreeRTOS han sido iniciadas exitosamente.");
 }
